@@ -2,6 +2,7 @@
 
 require 'i18n'
 require_relative '../embedded_references/syntax'
+require_relative '../embedded_references/transforms'
 
 module I18n
   module Backend
@@ -29,12 +30,21 @@ module I18n
     #
     # `exists?` does not resolve references: it answers whether the key is
     # defined, like I18n does for interpolations.
+    #
+    # `${key|upcase}` applies a transform to the referenced text once it is
+    # fully resolved (see I18n::EmbeddedReferences::Transforms). An unknown
+    # transform name, or a transform on a reference whose value is not text,
+    # raises TransformError: both are mistakes in the locale files, like a
+    # cycle, not something to render. A pluralization hash looked up without
+    # `count` stays a hash, with the transform applied to each of its entries.
     module EmbeddedReferences
       class CircularReferenceError < I18n::ArgumentError
         def initialize(chain)
           super("circular embedded reference: #{chain.join(' -> ')}")
         end
       end
+
+      class TransformError < I18n::ArgumentError; end
 
       REQUESTED_LOCALE_KEY = :i18n_embedded_references_requested_locale
       RESOLUTION_STACK_KEY = :i18n_embedded_references_stack
@@ -112,12 +122,26 @@ module I18n
 
         tokens = I18n::EmbeddedReferences::Syntax.tokenize(string)
         resolved = tokens.map do |token|
-          token.is_a?(String) ? token : resolve_reference(token.key, options, nested: nested)
+          token.is_a?(String) ? token : resolve_token(token, options, nested: nested)
         end
 
         # A translation consisting of a single reference keeps the referenced
         # value as-is, so `${some.hash}` and `${some.array}` return structures.
         I18n::EmbeddedReferences::Syntax.single_reference?(tokens) ? resolved.first : resolved.join
+      end
+
+      def resolve_token(reference, options, nested:)
+        return resolve_reference(reference.key, options, nested: nested) unless reference.transforms?
+
+        check_transforms(reference)
+        return transform(reference, resolve_reference(reference.key, options, nested: false)) unless nested
+
+        # Inside a structure a missing reference renders as the message of the
+        # exception handler, which must not be transformed (it names the key).
+        value = catch(:exception) { resolve_reference(reference.key, options, nested: false) }
+        return resolve_reference(reference.key, options, nested: true) if value.is_a?(I18n::MissingTranslation)
+
+        transform(reference, value)
       end
 
       def resolve_reference(key, options, nested:)
@@ -137,6 +161,24 @@ module I18n
       ensure
         stack.pop
         Thread.current[RESOLUTION_STACK_KEY] = nil if stack.empty?
+      end
+
+      # Checked before the lookup so a typo fails even if the key is missing.
+      def check_transforms(reference)
+        unknown = I18n::EmbeddedReferences::Transforms.unknown(reference.transforms)
+        return if unknown.empty?
+
+        raise TransformError, "unknown transform #{unknown.first.inspect} in #{reference.marker}"
+      end
+
+      # Applied after the reference is fully resolved (nested references
+      # included), so only `%{}` placeholders remain and those are preserved.
+      def transform(reference, value)
+        transforms = I18n::EmbeddedReferences::Transforms
+        return transforms.apply(reference.transforms, value) if value.is_a?(String)
+        return value.transform_values { |v| transform(reference, v) } if transforms.pluralization?(value)
+
+        raise TransformError, "#{reference.marker} cannot transform a value that is not text (#{value.class})"
       end
     end
   end

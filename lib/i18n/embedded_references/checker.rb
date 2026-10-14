@@ -4,6 +4,8 @@ require 'yaml'
 require 'set'
 require 'date'
 require_relative 'syntax'
+require_relative 'transforms'
+require_relative 'checker/text_targets'
 
 module I18n
   module EmbeddedReferences
@@ -12,9 +14,13 @@ module I18n
     # Loads the files without booting I18n or Rails, flattens them into
     # `{ locale => { "dotted.key" => value } }` and verifies every reference:
     #
-    # - broken:  the target key does not exist in the locale or its fallbacks
-    # - cycle:   following references leads back to the starting key
-    # - scope:   a reference embedded in text points at a Hash/Array target
+    # - broken:    the target key does not exist in the locale or its fallbacks
+    # - cycle:     following references leads back to the starting key
+    # - scope:     a reference embedded in text points at a Hash/Array target
+    # - transform: `${key|nope}` names a transform that does not exist, or a
+    #              transform is applied to a target that is not text (a Hash
+    #              or Array, a number, a boolean...), directly or through
+    #              other references. A pluralization hash of texts is fine
     #
     # Fallbacks default to the region-stripped parent (`es-CL` -> `es`), can be
     # extended per locale, and `default_fallbacks` are appended to every chain
@@ -30,6 +36,8 @@ module I18n
     # regional parent for the other locales: their chain is only the locale
     # plus the `default_fallbacks` given by the user.
     class Checker
+      include TextTargets
+
       Problem = Struct.new(:kind, :severity, :locale, :key, :file, :message, keyword_init: true) do
         def error?
           severity == :error
@@ -186,6 +194,11 @@ module I18n
         scopes_of(locale, create: false).include?(key)
       end
 
+      # The first locale of the chain that has the key, be it a value or a scope.
+      def source_of(locale, key)
+        chain(locale).find { |l| key_defined?(l, key) || scope?(l, key) }
+      end
+
       def check_references
         count = 0
         @translations.each do |locale, keys|
@@ -201,9 +214,11 @@ module I18n
         count
       end
 
-      def check_reference(locale, key, ref, whole)
+      def check_reference(locale, key, reference, whole)
         file = @origins[locale][key]
-        found = chain(locale).find { |l| key_defined?(l, ref) || scope?(l, ref) }
+        ref = reference.key
+        check_transform_names(locale, key, reference, file)
+        found = source_of(locale, ref)
         if found.nil?
           return if ignored?(ref)
 
@@ -212,6 +227,16 @@ module I18n
         elsif !whole && scope?(found, ref)
           problem(:scope, :error, locale, key, file,
                   "reference ${#{ref}} is embedded in text but points to a hash or array")
+        elsif reference.transforms? && (target = non_text_target(locale, ref))
+          problem(:transform, :error, locale, key, file,
+                  "reference #{reference.marker} applies a transform to #{target}")
+        end
+      end
+
+      def check_transform_names(locale, key, reference, file)
+        Transforms.unknown(reference.transforms).each do |name|
+          problem(:transform, :error, locale, key, file,
+                  "unknown transform #{name.inspect} in #{reference.marker} (known: #{Transforms::NAMES.join(', ')})")
         end
       end
 
@@ -248,7 +273,7 @@ module I18n
         return [] unless source
 
         refs = []
-        each_string(@translations[source][key]) { |s| refs.concat(scan(s).map(&:first)) }
+        each_string(@translations[source][key]) { |s| refs.concat(scan(s).map { |reference, _| reference.key }) }
         refs.select { |ref| chain(locale).any? { |l| key_defined?(l, ref) } }
       end
 
@@ -260,13 +285,13 @@ module I18n
         end
       end
 
-      # Returns [[key, whole_string?], ...] skipping escaped `$${}` markers.
+      # Returns [[Reference, whole_string?], ...] skipping escaped `$${}` markers.
       def scan(string)
         return [] unless Syntax.markers?(string)
 
         tokens = Syntax.tokenize(string)
         whole = Syntax.single_reference?(tokens)
-        tokens.grep(Syntax::Reference).map { |ref| [ref.key, whole] }
+        tokens.grep(Syntax::Reference).map { |ref| [ref, whole] }
       end
 
       def ignored?(ref)
